@@ -1,6 +1,5 @@
 import {
   arrayToMap,
-  easeOut,
   isBounds,
   MAX_ZOOM,
   MIN_ZOOM,
@@ -29,7 +28,6 @@ import type {
   NonDeletedSceneElementsMap,
 } from "@excalidraw/element/types";
 
-import { AnimationController } from "./renderer/animation";
 import { getNormalizedZoom } from "./scene";
 
 import type {
@@ -42,16 +40,14 @@ import type {
   Zoom,
 } from "./types";
 
-export const SCROLL_TO_CONTENT_ANIMATION_KEY = "animateScrollToContent";
-
-const DEFAULT_SCROLL_ANIMATION_DURATION = 500;
-
-/** rubberband snap-back animation duration, in ms — kept snappier than the
- * default scroll animation so releasing an overscroll feels responsive */
-const SNAP_BACK_ANIMATION_DURATION = 250;
-
 /** default rubberband overscroll give for scroll locks, in viewport px */
 export const DEFAULT_OVERSCROLL = 150;
+
+type ZoomOptions = {
+  viewportX: number;
+  viewportY: number;
+  nextZoom: NormalizedZoomValue;
+};
 
 export type AnimationOptions = {
   duration?: number;
@@ -131,18 +127,6 @@ export type SetViewportOptions = {
 };
 
 type Viewport = Pick<AppState, "scrollX" | "scrollY" | "zoom">;
-
-const resolveAnimationDuration = (
-  animation: AnimationOptions | boolean | undefined,
-): number | null => {
-  if (animation === false) {
-    return null;
-  }
-  if (animation === true || animation == null) {
-    return DEFAULT_SCROLL_ANIMATION_DURATION;
-  }
-  return animation.duration ?? DEFAULT_SCROLL_ANIMATION_DURATION;
-};
 
 const resolveOverscroll = (
   overscroll: boolean | number | undefined,
@@ -267,70 +251,68 @@ export const isViewportOverscrolled = (
   );
 };
 
-/**
- * Rubberband snap-back: animates the viewport from its current (possibly
- * overscrolled) position back inside the lock box via the shared
- * AnimationController. No-op when already within the hard bounds (or when there
- * is no lock).
- */
-export const animateToConstraints = (
-  state: Pick<
-    AppState,
-    "scrollX" | "scrollY" | "zoom" | "width" | "height" | "scrollConstraints"
-  >,
-  onFrame: (
-    viewport: Pick<
-      AppState,
-      "scrollX" | "scrollY" | "zoom" | "shouldCacheIgnoreZoom"
-    >,
-  ) => void,
-  duration = SNAP_BACK_ANIMATION_DURATION,
-) => {
-  const target = constrainScrollState(state); // hard clamp (no overscroll give)
+/** private helper. Use {@link getViewportForZoomWithScrollConstraints} instead */
+const getViewportForZoom = (
+  { viewportX, viewportY, nextZoom }: ZoomOptions,
+  appState: AppState,
+): Viewport => {
+  const appLayerX = viewportX - appState.offsetLeft;
+  const appLayerY = viewportY - appState.offsetTop;
 
-  if (
-    target.scrollX === state.scrollX &&
-    target.scrollY === state.scrollY &&
-    target.zoom.value === state.zoom.value
-  ) {
-    return;
-  }
+  const currentZoom = appState.zoom.value;
 
-  animateToViewport(state, target, duration, onFrame);
+  // get original scroll position without zoom
+  const baseScrollX = appState.scrollX + (appLayerX - appLayerX / currentZoom);
+  const baseScrollY = appState.scrollY + (appLayerY - appLayerY / currentZoom);
+
+  // get scroll offsets for target zoom level
+  const zoomOffsetScrollX = -(appLayerX - appLayerX / nextZoom);
+  const zoomOffsetScrollY = -(appLayerY - appLayerY / nextZoom);
+
+  return {
+    scrollX: baseScrollX + zoomOffsetScrollX,
+    scrollY: baseScrollY + zoomOffsetScrollY,
+    zoom: {
+      value: nextZoom,
+    },
+  };
 };
 
 /**
- * Scrolls (and, per `fit`, zooms) the viewport so the given target box is in
- * view, optionally animating the transition. `onComplete` runs once the
- * viewport has settled on the target.
+ * Resolves a focal-point zoom against the active scroll constraints while
+ * preserving the current rubberband displacement in screen pixels. This lets
+ * zoom and scroll-constraint snap-back compose without either visually
+ * cancelling the other.
  */
-export const setViewportToBounds = (
+export const getViewportForZoomWithScrollConstraints = (
+  opts: ZoomOptions,
   state: AppState,
-  bounds: Bounds,
-  // NOTE offsets must be resolved (see `App.resolveViewportOffsets`)
-  opts: Pick<SetViewportOptions, "fit" | "animation"> & { offsets?: Offsets },
-  onFrame: (
-    state: Pick<
-      AppState,
-      "scrollX" | "scrollY" | "zoom" | "shouldCacheIgnoreZoom"
-    >,
-  ) => void,
-  onComplete?: () => void,
-) => {
-  AnimationController.cancel(SCROLL_TO_CONTENT_ANIMATION_KEY);
+): Viewport => {
+  const restingViewport = constrainScrollState(state);
+  const overscrollX =
+    (state.scrollX - restingViewport.scrollX) * state.zoom.value;
+  const overscrollY =
+    (state.scrollY - restingViewport.scrollY) * state.zoom.value;
 
-  const viewport = getTargetViewport(state, bounds, opts.fit, opts.offsets);
+  const zoomedViewport = constrainScrollState({
+    ...state,
+    ...getViewportForZoom(opts, state),
+  });
 
-  const duration = resolveAnimationDuration(opts.animation);
-
-  if (duration === null) {
-    // no animation: jump straight to the target. Re-enable zoom caching in
-    // case we just cancelled an in-flight animation that had suppressed it.
-    onFrame({ ...viewport, shouldCacheIgnoreZoom: false });
-    onComplete?.();
-  } else {
-    animateToViewport(state, viewport, duration, onFrame, onComplete);
+  if (!state.scrollConstraints?.lockScroll || (!overscrollX && !overscrollY)) {
+    return zoomedViewport;
   }
+
+  const zoom = zoomedViewport.zoom.value;
+  return constrainScrollState(
+    {
+      ...state,
+      ...zoomedViewport,
+      scrollX: zoomedViewport.scrollX + overscrollX / zoom,
+      scrollY: zoomedViewport.scrollY + overscrollY / zoom,
+    },
+    state.scrollConstraints.overscroll,
+  );
 };
 
 const zoomValueToFitBoundsOnViewport = (
@@ -541,7 +523,7 @@ export const resolveViewportTarget = (
 export const getConstrainedTargetViewport = (
   appState: AppState,
   bounds: Bounds,
-  // NOTE offsets must be resolved (see `App.resolveViewportOffsets`)
+  // NOTE offsets must be resolved (see `AppViewport.resolveOffsets`)
   {
     fit,
     offsets,
@@ -628,44 +610,6 @@ export const interpolateViewport = ({
       zoom,
     zoom: { value: zoom },
   };
-};
-
-/** Eases the viewport from its current position to `target` over `duration`,
- * driving the transition through the shared AnimationController so it doesn't
- * slow down other processes. */
-const animateToViewport = (
-  from: Viewport,
-  target: Viewport,
-  duration: number,
-  onFrame: (
-    state: Pick<
-      AppState,
-      "scrollX" | "scrollY" | "zoom" | "shouldCacheIgnoreZoom"
-    >,
-  ) => void,
-  onComplete?: () => void,
-) => {
-  AnimationController.start<{ elapsed: number }>(
-    SCROLL_TO_CONTENT_ANIMATION_KEY,
-    ({ deltaTime, state }) => {
-      const elapsed = (state?.elapsed ?? 0) + deltaTime;
-      const progress = Math.min(elapsed / duration, 1);
-      const factor = easeOut(clamp(progress, 0, 1));
-
-      onFrame({
-        ...interpolateViewport({ from, target, factor }),
-        shouldCacheIgnoreZoom: progress < 1, // ignore zoom caching while animating
-      });
-
-      if (progress < 1) {
-        return { elapsed };
-      }
-
-      onComplete?.();
-
-      return null;
-    },
-  );
 };
 
 const doBoundsExceedViewport = (appState: AppState, bounds: Bounds) => {
